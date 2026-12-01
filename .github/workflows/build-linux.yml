@@ -1,0 +1,27 @@
+name: build-linux
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: musl tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Build API
+        run: cargo build --release --target x86_64-unknown-linux-musl -p atlas-api
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: atlas-api-linux-musl
+          path: target/x86_64-unknown-linux-musl/release/atlas-api
+          if-no-files-found: error

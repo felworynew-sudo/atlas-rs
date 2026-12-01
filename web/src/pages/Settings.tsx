@@ -7,6 +7,7 @@ import { Header, useLoad } from '../ui';
 import AgentDrafts from './AgentDrafts';
 import Appearance from './Appearance';
 import ApiTokens from './ApiTokens';
+import CatalogCopy from './CatalogCopy';
 import ExportImport from './ExportImport';
 import MarketplaceSettings from './MarketplaceSettings';
 import Modifiers from './Modifiers';
@@ -24,6 +25,7 @@ const SECTIONS: Section[] = [
   { id: 'users', title: 'Сотрудники', perm: 'settings.users' },
   { id: 'roles', title: 'Роли и доступы', perm: 'settings.users' },
   { id: 'stores', title: 'Филиалы', perm: 'settings.edit' },
+  { id: 'catalog-copy', title: 'Копирование каталога', perm: 'settings.edit' },
   { id: 'suppliers', title: 'Поставщики', perm: 'settings.suppliers' },
   { id: 'categories', title: 'Категории товаров', perm: 'settings.categories' },
   { id: 'units', title: 'Единицы измерения', perm: 'settings.edit' },
@@ -185,6 +187,7 @@ export default function Settings() {
   const def = SECTIONS.find((x) => x.id === section);
   if (!def || (def.perm && !s.can(def.perm))) return <Navigate to="/settings" replace />;
   if (section === 'users') return <Users />;
+  if (section === 'catalog-copy') return <CatalogCopy />;
   if (section === 'modifiers') return <Modifiers />;
   if (section === 'print-settings') return <PrintTemplates />;
   if (section === 'price-types') return <PriceTypes />;

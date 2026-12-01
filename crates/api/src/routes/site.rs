@@ -197,6 +197,8 @@ async fn clients(State(state): State<AppState>, headers: HeaderMap) -> AppResult
 pub struct StoreIn {
     pub external_id: String,
     pub name: String,
+    #[serde(default)]
+    pub address: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -272,6 +274,7 @@ async fn sync(State(state): State<AppState>, headers: HeaderMap, Json(dto): Json
 
     // Филиалы
     let mut store_map: HashMap<String, Uuid> = HashMap::new();
+    let mut seen_stores: Vec<String> = Vec::new();
     for st in &dto.stores {
         let e = st.external_id.trim();
         let row: Option<(Uuid,)> = sqlx::query_as("SELECT id FROM stores WHERE organization_id=$1 AND external_id=$2")
@@ -281,25 +284,70 @@ async fn sync(State(state): State<AppState>, headers: HeaderMap, Json(dto): Json
             .await?;
         let id = match row {
             Some((id,)) => {
-                sqlx::query("UPDATE stores SET name=$2, deleted_at=NULL, auto_close_time=$3 WHERE id=$1")
-                    .bind(id).bind(st.name.trim()).bind(SITE_AUTO_CLOSE).execute(&mut *tx).await?;
-                id
-            }
-            None => {
-                let id = Uuid::new_v4();
-                sqlx::query("INSERT INTO stores (id, organization_id, name, external_id, auto_close_time) VALUES ($1,$2,$3,$4,$5)")
+                sqlx::query("UPDATE stores SET name=$2, address=COALESCE($3,address), deleted_at=NULL, auto_close_time=$4 WHERE id=$1")
                     .bind(id)
-                    .bind(org_id)
                     .bind(st.name.trim())
-                    .bind(e)
+                    .bind(st.address.as_deref())
                     .bind(SITE_AUTO_CLOSE)
                     .execute(&mut *tx)
                     .await?;
                 id
             }
+            None => {
+                // Филиал могли завести в Атласе вручную до подключения к сайту.
+                // Привязываем его по точному названию, чтобы не появился дубль.
+                let adopted: Option<(Uuid,)> = sqlx::query_as(
+                    "SELECT id FROM stores WHERE organization_id=$1 AND external_id IS NULL AND deleted_at IS NULL \
+                     AND lower(trim(name)) = lower(trim($2)) ORDER BY created_at LIMIT 1",
+                )
+                .bind(org_id)
+                .bind(st.name.trim())
+                .fetch_optional(&mut *tx)
+                .await?;
+                match adopted {
+                    Some((id,)) => {
+                        sqlx::query("UPDATE stores SET external_id=$2, name=$3, address=COALESCE($4,address) WHERE id=$1")
+                            .bind(id)
+                            .bind(e)
+                            .bind(st.name.trim())
+                            .bind(st.address.as_deref())
+                            .execute(&mut *tx)
+                            .await?;
+                        id
+                    }
+                    None => {
+                        let id = Uuid::new_v4();
+                        sqlx::query(
+                            "INSERT INTO stores (id, organization_id, name, address, external_id, auto_close_time) \
+                             VALUES ($1,$2,$3,$4,$5,$6)",
+                        )
+                        .bind(id)
+                        .bind(org_id)
+                        .bind(st.name.trim())
+                        .bind(st.address.as_deref().unwrap_or(""))
+                        .bind(e)
+                        .bind(SITE_AUTO_CLOSE)
+                        .execute(&mut *tx)
+                        .await?;
+                        id
+                    }
+                }
+            }
         };
         store_map.insert(e.to_string(), id);
+        seen_stores.push(e.to_string());
     }
+    // Филиалы сайта — источник истины для связанных точек. Если сайт больше не присылает филиал,
+    // мягко удаляем его в Атласе (история продаж и документы остаются). Ручные филиалы без external_id не трогаем.
+    let hidden_stores = sqlx::query(
+        "UPDATE stores SET deleted_at=now() WHERE organization_id=$1 AND external_id IS NOT NULL \
+         AND deleted_at IS NULL AND NOT (external_id = ANY($2))",
+    )
+    .bind(org_id)
+    .bind(&seen_stores)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
 
     // Роли: «Админ», «Продавец» — по умолчанию; «Просмотр (сайт)» — заводим, если нет.
     let roles: Vec<(Uuid, String)> = sqlx::query_as("SELECT id, key FROM roles WHERE organization_id=$1").bind(org_id).fetch_all(&mut *tx).await?;
@@ -393,7 +441,7 @@ async fn sync(State(state): State<AppState>, headers: HeaderMap, Json(dto): Json
         .await?
         .rows_affected();
     tx.commit().await?;
-    Ok(Json(json!({ "organizationId": org_id, "created": created, "stores": store_map.len(), "usersAdded": added, "usersUpdated": updated, "usersDeactivated": off })))
+    Ok(Json(json!({ "organizationId": org_id, "created": created, "stores": store_map.len(), "storesHidden": hidden_stores, "usersAdded": added, "usersUpdated": updated, "usersDeactivated": off })))
 }
 
 #[derive(Deserialize)]
