@@ -24,7 +24,7 @@ use chrono::{Duration, NaiveDate};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 // Динамический SQL здесь собирается только из констант (BUSINESS_DATE) — без пользовательского ввода.
-use sqlx::Row;
+use sqlx::{FromRow, Row};
 use std::collections::HashMap;
 use uuid::Uuid;
 
@@ -48,6 +48,28 @@ pub fn router() -> Router<AppState> {
         .route("/sales", get(sales))
         .route("/clients", get(clients))
         .route("/cashbox", get(site_cashbox).post(site_cashbox_add))
+        .route("/stores", get(site_stores))
+}
+
+#[derive(Serialize, FromRow)]
+#[serde(rename_all = "camelCase")]
+pub struct SiteStoreView {
+    pub id: Uuid,
+    pub name: String,
+    pub address: String,
+    pub external_id: Option<String>,
+}
+
+/// Филиалы Атласа для обратной синхронизации: сайт видит ручные филиалы без external_id
+/// (их завели прямо в CRM) и заводит их у себя, после чего следующий sync свяжет по имени.
+async fn site_stores(State(s): State<AppState>, headers: HeaderMap) -> AppResult<Json<Value>> {
+    super::auth::check_site_secret(&headers)?;
+    let rows: Vec<SiteStoreView> = sqlx::query_as(
+        "SELECT id, name, address, external_id FROM stores WHERE deleted_at IS NULL ORDER BY created_at",
+    )
+    .fetch_all(&s.pool)
+    .await?;
+    Ok(Json(json!({ "stores": rows })))
 }
 
 /// Движение кассы, присланное сайтом (инкассация в дев-панели).
