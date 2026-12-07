@@ -314,10 +314,10 @@ function ClosedModal({ shift, latest, onClose, onChanged, onEdit, onSale }: {
       <ShiftSummary shift={shift} />
       {error && <div className="error" role="alert">{error}</div>}
       {(s.can('shift.edit_data') || s.can('sale.new')) && <div className="row wrap" style={{ marginTop: 16 }}>
-        {s.can('shift.edit_data') && <button className="btn inline" onClick={onEdit}>Исправить данные смены</button>}
+        {s.can('shift.edit_data') && !shift.historical && <button className="btn inline" onClick={onEdit}>Исправить данные смены</button>}
         {s.can('sale.new') && shift.staff.length > 0 && <button className="btn light inline" onClick={onSale}>Добавить продажу в смену</button>}
       </div>}
-      {latest && s.can('shift.edit_data') && (
+      {latest && s.can('shift.edit_data') && !shift.historical && (
         <button className="btn danger" style={{ marginTop: 16 }} onClick={() => api(`/shifts/${shift.id}/reopen`, { method: 'POST' }).then(onChanged).catch((e: unknown) => setError(e instanceof Error ? e.message : 'Ошибка'))}>Отменить закрытие</button>
       )}
     </Modal>

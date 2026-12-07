@@ -752,9 +752,14 @@ pub async fn auto_close_due(pool: &PgPool, now: DateTime<Utc>) -> AppResult<usiz
 /// «Отменить закрытие»: только последняя смена филиала.
 async fn reopen(State(s): State<AppState>, ctx: AuthContext, Path(id): Path<Uuid>) -> AppResult<Json<ShiftView>> {
     ctx.require("shift.edit_data")?;
-    let row: Option<(Uuid, Option<DateTime<Utc>>)> =
-        sqlx::query_as("SELECT store_id, closed_at FROM shifts WHERE id=$1 AND organization_id=$2").bind(id).bind(ctx.org_id).fetch_optional(&s.pool).await?;
-    let (store_id, closed_at) = row.ok_or_else(|| AppError::NotFound("Смена не найдена".into()))?;
+    let row: Option<(Uuid, Option<DateTime<Utc>>, bool)> =
+        sqlx::query_as("SELECT store_id, closed_at, historical FROM shifts WHERE id=$1 AND organization_id=$2").bind(id).bind(ctx.org_id).fetch_optional(&s.pool).await?;
+    let (store_id, closed_at, historical) = row.ok_or_else(|| AppError::NotFound("Смена не найдена".into()))?;
+    if historical {
+        return Err(AppError::BadRequest(
+            "Историческая смена создана автоматически для продаж за прошлый день и не открывается. Добавляйте продажи в таблице.".into(),
+        ));
+    }
     let Some(closed_at) = closed_at else {
         return Err(AppError::BadRequest("Смена не закрыта".into()));
     };
