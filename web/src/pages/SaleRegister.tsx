@@ -36,19 +36,24 @@ export default function SaleRegister() {
     if (sale.secondPaymentMethodId) addPayment(sale.secondPaymentMethodId, sale.secondPaymentValue ?? 0);
   }
 
+  const today = saleDay(new Date());
+  const isPastDay = day < today;
   if (!session.can('sale.history')) return <><Header title="Таблица продаж" /><div className="empty">Нет доступа к истории продаж</div></>;
 
   return <>
     <Header title="Таблица продаж" />
     <main className="page wide">
       <div className="row sale-register-controls">
-        <label className="field"><span>День</span><input type="date" value={day} onChange={(e) => { if (e.target.value) setDay(e.target.value); }} /></label>
+        <label className="field"><span>День</span><input type="date" max={today} value={day} onChange={(e) => { if (e.target.value) setDay(e.target.value); }} /></label>
         <label className="field"><span>Филиал</span><select value={storeId} onChange={(e) => setSelected(e.target.value)}>
           {session.stores.map((store) => <option key={store.id} value={store.id}>{store.name}</option>)}
         </select></label>
         {canSell && <button type="button" className="btn inline" disabled={!storeId} onClick={() => setEntry('new')}>Добавить продажу</button>}
         <button type="button" className="btn light inline" onClick={sales.reload}>Обновить</button>
       </div>
+      {canSell && isPastDay && <p className="sub sale-register-hint">
+        За прошлый день смену открывать не нужно. Если её не было, при добавлении продажи она создастся автоматически и останется закрытой.
+      </p>}
       {sales.loading && <Spinner />}
       {sales.error && <p className="error">{sales.error}</p>}
       {!sales.loading && !sales.error && <div className="sale-register-scroll" tabIndex={0} aria-label="Продажи за выбранный день">

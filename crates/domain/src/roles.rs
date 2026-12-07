@@ -14,6 +14,7 @@ const CASHIER_PERMS: &[&str] = &[
     "sale.new",
     "sale.history",
     "sale.custom_product",
+    "sale.without_shift",
     "product.view",
     "stock.view",
     "spending.view",

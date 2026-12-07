@@ -28,6 +28,7 @@ export function SaleEntry({ storeId, day, sale, closedShift, onSaved, onCancel }
     ? api<{ id: string; name: string }[]>(`/sales/${saleId}/staff`)
     : Promise.resolve([]), [saleId]);
   const initialTime = saleTime(sale ? new Date(sale.saleDate) : new Date());
+  const today = saleDay(new Date());
   const [date, setDate] = useState(day);
   const [time, setTime] = useState(initialTime);
   // Филиал, к которому относится продажа. При редактировании его можно сменить: продажа
@@ -126,8 +127,11 @@ export function SaleEntry({ storeId, day, sale, closedShift, onSaved, onCancel }
   return (
     <form className="sale-entry" onSubmit={save}>
       <h2>{sale ? 'Редактировать продажу' : closedShift ? 'Продажа в закрытую смену' : 'Новая продажа'}</h2>
+      {!sale && !closedShift && date < today && <p className="notice">
+        За прошлый день смену открывать не нужно: если её не было, она создастся автоматически и останется закрытой. Продажа попадёт в таблицу, историю смен и отчёты.
+      </p>}
       <div className="sale-entry-fields">
-        <label className="field"><span>Дата</span><input required readOnly={!!closedShift} type="date" value={date} onChange={(e) => setDate(e.target.value)} /></label>
+        <label className="field"><span>Дата</span><input required readOnly={!!closedShift} max={today} type="date" value={date} onChange={(e) => setDate(e.target.value)} /></label>
         <label className="field"><span>Время (МСК)</span><input required type="time" value={time} onChange={(e) => setTime(e.target.value)} /></label>
         {sale && otherStores.length > 0 && (
           <label className="field" style={{ gridColumn: '1 / -1' }}>

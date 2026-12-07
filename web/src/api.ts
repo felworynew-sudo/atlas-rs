@@ -330,6 +330,7 @@ export interface Shift {
   diff: number | null;
   comment: string;
   autoClosed: boolean;
+  historical?: boolean;
   closeDetails: { paymentMethodId: string; name: string; expected: number; actual: number; diff: number }[] | null;
   staff: { userId: string; name: string }[];
   cashbox: { id: string; amount: number; comment: string; createdAt: string }[];

@@ -118,7 +118,7 @@ async fn shift_flow() {
     let sale = |pm: &str, qty: u32| json!({"storeId": store, "paymentMethodId": pm, "items": [{"productId": milk, "qty": qty}]});
     let (st, e) = call(&env, Method::POST, "/api/sales", Some(ct), Some(sale(&cash_pm, 1))).await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
-    assert_eq!(e["message"], "Откройте смену, чтобы оформить продажу");
+    assert_eq!(e["message"], "Сегодня смена не открыта. Откройте смену, чтобы оформить продажу.");
 
     // открытие: остаток по умолчанию — баланс кассы; вторая открытая смена невозможна
     let (st, none) = call(&env, Method::GET, &format!("/api/shifts/current?storeId={store}"), Some(ct), None).await;
@@ -274,6 +274,48 @@ async fn shift_flow() {
     eq(&closed2["diff"], 0.0);
     let (_, hist) = call(&env, Method::GET, &format!("/api/shifts?storeId={store}"), Some(ct), None).await;
     assert_eq!(hist.as_array().unwrap().len(), 2);
+
+    // ---- исторические продажи за прошлый день ----
+    // Смену не открывали, но продажу из таблицы можно внести: смена создастся сама и будет закрыта.
+    let past = iso(Utc::now() - Duration::days(3));
+    let retro_body = json!({"storeId": store, "paymentMethodId": cash_pm, "saleDate": past,
+        "items": [{"productId": milk, "qty": 1}]});
+    let (st, retro) = call(&env, Method::POST, "/api/sales", Some(t), Some(retro_body.clone())).await;
+    assert_eq!(st, StatusCode::OK, "{retro}");
+    let retro_shift = s(&retro["shiftId"]);
+    let (st, rs) = call(&env, Method::GET, &format!("/api/shifts/{retro_shift}"), Some(t), None).await;
+    assert_eq!(st, StatusCode::OK, "{rs}");
+    assert_eq!(rs["historical"], true);
+    assert_eq!(rs["autoClosed"], true);
+    eq(&rs["totals"]["sales"], 100.0);
+    eq(&rs["expectedCash"], 100.0);
+    eq(&rs["actualCash"], 100.0);
+    eq(&rs["diff"], 0.0);
+    assert!(rs["closedAt"].is_string());
+
+    // Вторая продажа за тот же день попадает в ту же историческую смену, расхождение остаётся нулевым.
+    let (st, retro2) = call(&env, Method::POST, "/api/sales", Some(t), Some(retro_body)).await;
+    assert_eq!(st, StatusCode::OK, "{retro2}");
+    assert_eq!(s(&retro2["shiftId"]), retro_shift);
+    let (_, rs2) = call(&env, Method::GET, &format!("/api/shifts/{retro_shift}"), Some(t), None).await;
+    eq(&rs2["totals"]["sales"], 200.0);
+    eq(&rs2["expectedCash"], 200.0);
+    eq(&rs2["actualCash"], 200.0);
+    eq(&rs2["diff"], 0.0);
+    let (_, hist) = call(&env, Method::GET, &format!("/api/shifts?storeId={store}"), Some(ct), None).await;
+    assert_eq!(hist.as_array().unwrap().len(), 3);
+    assert_eq!(hist.as_array().unwrap().iter().filter(|s| s["historical"] == true).count(), 1);
+
+    // Продавец тоже может внести продажу за прошлый день: право «sale.without_shift» есть у роли по умолчанию.
+    let kate_past = iso(Utc::now() - Duration::days(4));
+    let (st, kate_retro) = call(&env, Method::POST, "/api/sales", Some(ct), Some(json!({
+        "storeId": store, "paymentMethodId": cash_pm, "saleDate": kate_past,
+        "items": [{"productId": milk, "qty": 1}]
+    }))).await;
+    assert_eq!(st, StatusCode::OK, "{kate_retro}");
+    let (_, kate_shift) = call(&env, Method::GET, &format!("/api/shifts/{}", s(&kate_retro["shiftId"])), Some(ct), None).await;
+    assert_eq!(kate_shift["historical"], true);
+    assert!(kate_shift["staff"].as_array().unwrap().iter().any(|person| person["name"] == "Катя"));
 
     // ---- чеклист ----
     let (st, items) = call(&env, Method::PUT, "/api/checklist/items", Some(t), Some(json!({"storeId": store, "items": [

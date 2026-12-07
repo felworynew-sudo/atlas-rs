@@ -27,8 +27,7 @@ export function ShiftSummary({ shift, onEditOpening, canEditOpening }: {
   const diff = shift.diff ?? 0;
   // Разделяем расхождение по кассе и по безналичным способам: иначе ошибка в терминале
   // выглядит как «недосдача наличных», хотя касса сошлась (реальный случай 21.11.2026).
-  const cashDiff = Math.round(((shift.actualCash ?? 0) - t.expectedCash) * 100) / 100;
-  const closeDetails = shift.closeDetails ?? [];
+  const cashDiff = Math.round(((shift.actualCash ?? 0) - t.expectedCash) * 100) / 100;  const closeDetails = shift.closeDetails ?? [];
   const methodDiff = (id: string) => closeDetails.find((d) => d.paymentMethodId === id);
   const noncash = t.byMethod.filter((m) => m.kind !== 'cash' && (m.sales !== 0 || m.returns !== 0));
   const movements = cashboxLines(shift);
@@ -43,6 +42,9 @@ export function ShiftSummary({ shift, onEditOpening, canEditOpening }: {
   ];
 
   return <>
+    {shift.historical && <div className="notice">
+      Историческая смена: создана автоматически для продаж за прошлый день. Касса не открывалась, поэтому расхождение по ней не считается — выручка и чеки сохранены.
+    </div>}
     <div className="card">
       <div className="day" style={{ marginTop: 0 }}>Выручка</div>
       <Line bold label={`Всего${t.checks > 1 ? ` · чеков ${t.checks}` : ''}`} value={rub(t.sales)} />

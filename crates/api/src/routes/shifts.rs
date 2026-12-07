@@ -50,6 +50,8 @@ pub struct ShiftRow {
     pub diff: Option<f64>,
     pub comment: String,
     pub auto_closed: bool,
+    /// Смена создана задним числом из таблицы продаж: без кассы и без сдачи.
+    pub historical: bool,
     /// закрытие по способам оплаты: [{paymentMethodId, expected, actual, diff}]
     pub close_details: Option<Value>,
 }
@@ -127,7 +129,7 @@ pub struct ShiftView {
 }
 
 const SELECT_SHIFTS: &str = "SELECT id, xmin::text AS revision, store_id, opened_by, opened_at, closed_at, closed_by, opening_cash::float8 AS opening_cash, \
-     expected_cash::float8 AS expected_cash, actual_cash::float8 AS actual_cash, diff::float8 AS diff, comment, auto_closed, close_details \
+     expected_cash::float8 AS expected_cash, actual_cash::float8 AS actual_cash, diff::float8 AS diff, comment, auto_closed, historical, close_details \
      FROM shifts WHERE organization_id=$1 AND ($2::uuid IS NULL OR id=$2) AND ($3::uuid IS NULL OR store_id=$3) \
        AND ($4::timestamptz IS NULL OR opened_at >= $4) AND ($5::timestamptz IS NULL OR opened_at < $5) \
        AND (NOT $6 OR closed_at IS NULL) ORDER BY opened_at DESC LIMIT 500";
@@ -476,7 +478,7 @@ pub struct MethodActual {
 async fn lock_shift(db: &mut PgConnection, org: Uuid, id: Uuid) -> AppResult<ShiftRow> {
     sqlx::query_as::<_, ShiftRow>(
         "SELECT id, xmin::text AS revision, store_id, opened_by, opened_at, closed_at, closed_by, opening_cash::float8, \
-                expected_cash::float8, actual_cash::float8, diff::float8, comment, auto_closed, close_details \
+                expected_cash::float8, actual_cash::float8, diff::float8, comment, auto_closed, historical, close_details \
          FROM shifts WHERE organization_id=$1 AND id=$2 FOR UPDATE",
     )
         .bind(org).bind(id)
@@ -648,9 +650,56 @@ async fn edit_opening_cash(
     Ok(Json(view_one(&s.pool, ctx.org_id, id).await?))
 }
 
-pub async fn refresh_closed_shift(db: &mut PgConnection, org: Uuid, id: Uuid) -> AppResult<()> {
-    let row = lock_shift(db, org, id).await?;
-    if let (Some(end), Some(actual)) = (row.closed_at, row.actual_cash) {
+/// Историческая смена за локальный день продажи: открыта в 00:00, закрыта в 23:59:59,
+/// без кассы и без сменщика. Нужна, чтобы продажа за прошлый день попала в смену и отчёты.
+pub async fn create_historical_shift(
+    db: &mut PgConnection,
+    org: Uuid,
+    store: Uuid,
+    opened_by: Uuid,
+    sale_date: DateTime<Utc>,
+    seller: Uuid,
+) -> AppResult<Uuid> {
+    let inserted: Option<Uuid> = sqlx::query_scalar(
+        "INSERT INTO shifts (id, organization_id, store_id, opened_by, opened_at, closed_at, closed_by, \
+             opening_cash, expected_cash, actual_cash, diff, comment, auto_closed, historical) \
+         SELECT $1, $2, $3, $4, \
+             ((($5::timestamptz AT TIME ZONE st.timezone)::date)::timestamp AT TIME ZONE st.timezone), \
+             ((((($5::timestamptz AT TIME ZONE st.timezone)::date + 1)::timestamp) - interval '1 second') AT TIME ZONE st.timezone), \
+             NULL, 0, 0, 0, 0, 'Историческая смена: продажи за прошлый день без открытия смены', true, true \
+         FROM stores st WHERE st.id=$3 AND st.organization_id=$2 \
+         RETURNING id",
+    )
+    .bind(Uuid::new_v4())
+    .bind(org)
+    .bind(store)
+    .bind(opened_by)
+    .bind(sale_date)
+    .fetch_optional(&mut *db)
+    .await?;
+    let id = inserted.ok_or_else(|| AppError::BadRequest("Филиал не найден".into()))?;
+    sqlx::query("INSERT INTO shift_staff (shift_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+        .bind(id)
+        .bind(seller)
+        .execute(&mut *db)
+        .await?;
+    Ok(id)
+}
+
+pub async fn refresh_closed_shift(db: &mut PgConnection, org: Uuid, id: Uuid) -> AppResult<()> {    let row = lock_shift(db, org, id).await?;
+    let Some(end) = row.closed_at else { return Ok(()); };
+    // Историческая смена создаётся без кассы: после каждой продажи считаем «факт» равным расчёту,
+    // чтобы выручка попала в смену, а выдуманная недосдача не уменьшала P&L.
+    if row.historical {
+        let t = totals(db, org, &row, end).await?;
+        sqlx::query("UPDATE shifts SET expected_cash=$2::float8, actual_cash=$2::float8, diff=0, close_details=NULL WHERE id=$1")
+            .bind(id)
+            .bind(t.expected_cash)
+            .execute(db)
+            .await?;
+        return Ok(());
+    }
+    if let Some(actual) = row.actual_cash {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct RecordedActual { payment_method_id: Uuid, actual: f64 }

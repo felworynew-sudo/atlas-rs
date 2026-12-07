@@ -18,7 +18,7 @@ use axum::{
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sqlx::{FromRow, PgPool};
+use sqlx::{FromRow, PgConnection, PgPool};
 use std::collections::HashMap;
 use uuid::Uuid;
 
@@ -312,6 +312,136 @@ async fn first_of_kind(pool: &PgPool, org: Uuid, kind: &str) -> AppResult<Option
     Ok(row.map(|r| r.0))
 }
 
+/// Найти смену для продажи. Для прошлого дня без смены создаётся закрытая историческая смена.
+/// Для сегодняшнего дня по-прежнему нужна открытая смена (или закрытая смена этого дня).
+async fn resolve_shift_for_sale(
+    tx: &mut PgConnection,
+    ctx: &AuthContext,
+    store_id: Uuid,
+    sale_date: DateTime<Utc>,
+    requested: Option<Uuid>,
+    seller_id: Uuid,
+) -> AppResult<Option<Uuid>> {
+    // Блокируем филиал на время выбора/создания смены: две одновременные продажи
+    // за один прошлый день не должны создать две исторические смены.
+    let timezone: Option<String> = sqlx::query_scalar(
+        "SELECT timezone FROM stores WHERE id=$1 AND organization_id=$2 AND deleted_at IS NULL FOR UPDATE",
+    )
+    .bind(store_id)
+    .bind(ctx.org_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let timezone = timezone.ok_or_else(|| AppError::BadRequest("Филиал не найден".into()))?;
+    let (day, today): (chrono::NaiveDate, chrono::NaiveDate) = sqlx::query_as(
+        "SELECT ($1::timestamptz AT TIME ZONE $2)::date, (now() AT TIME ZONE $2)::date",
+    )
+    .bind(sale_date)
+    .bind(&timezone)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    // Явно выбрана закрытая смена (например, из истории смен): сотрудник должен быть в её составе.
+    if let Some(id) = requested {
+        let valid: Option<Uuid> = sqlx::query_scalar(
+            "SELECT sh.id FROM shifts sh JOIN stores st ON st.id=sh.store_id \
+             WHERE sh.organization_id=$1 AND sh.id=$2 AND sh.store_id=$3 AND sh.closed_at IS NOT NULL \
+               AND (sh.opened_at AT TIME ZONE st.timezone)::date=$4 \
+               AND EXISTS (SELECT 1 FROM shift_staff ss WHERE ss.shift_id=sh.id AND ss.user_id=$5) \
+             FOR UPDATE OF sh",
+        )
+        .bind(ctx.org_id)
+        .bind(id)
+        .bind(store_id)
+        .bind(day)
+        .bind(seller_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if valid.is_none() {
+            return Err(AppError::BadRequest(
+                "Выберите сотрудника этой закрытой смены и укажите дату смены".into(),
+            ));
+        }
+        return Ok(Some(id));
+    }
+
+    // Открытая смена на дату продажи.
+    let open: Option<Uuid> = sqlx::query_scalar(
+        "SELECT sh.id FROM shifts sh JOIN stores st ON st.id=sh.store_id \
+         WHERE sh.organization_id=$1 AND sh.store_id=$2 AND sh.closed_at IS NULL \
+           AND (sh.opened_at AT TIME ZONE st.timezone)::date=$3 \
+           AND (st.external_id IS NULL OR $3=(now() AT TIME ZONE st.timezone)::date) \
+         FOR UPDATE OF sh",
+    )
+    .bind(ctx.org_id)
+    .bind(store_id)
+    .bind(day)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(id) = open {
+        return Ok(Some(id));
+    }
+
+    // Закрытая смена этого дня: продажу можно внести в неё, если продавец в составе
+    // или у пользователя есть право вносить продажи без открытия смены.
+    let closed: Option<Uuid> = sqlx::query_scalar(
+        "SELECT sh.id FROM shifts sh JOIN stores st ON st.id=sh.store_id \
+         WHERE sh.organization_id=$1 AND sh.store_id=$2 AND sh.closed_at IS NOT NULL \
+           AND (sh.opened_at AT TIME ZONE st.timezone)::date=$3 \
+         ORDER BY sh.opened_at DESC LIMIT 1 FOR UPDATE OF sh",
+    )
+    .bind(ctx.org_id)
+    .bind(store_id)
+    .bind(day)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(id) = closed {
+        let in_staff: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM shift_staff WHERE shift_id=$1 AND user_id=$2)",
+        )
+        .bind(id)
+        .bind(seller_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !in_staff {
+            if !ctx.can("sale.without_shift") {
+                return Err(AppError::BadRequest(
+                    "Смена за этот день уже закрыта. Добавить продажу может сотрудник этой смены или пользователь с правом «Пробивать продажи без открытия смены».".into(),
+                ));
+            }
+            sqlx::query("INSERT INTO shift_staff (shift_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+                .bind(id)
+                .bind(seller_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        return Ok(Some(id));
+    }
+
+    // Смены за прошлый день нет: создаём закрытую историческую смену, чтобы продажа
+    // попала в таблицу, историю смен и отчёты, но не требовала открытия кассы.
+    if day < today {
+        if !ctx.can("sale.without_shift") {
+            return Err(AppError::BadRequest(
+                "За этот день смена не открыта. Включите право «Пробивать продажи без открытия смены» или откройте смену.".into(),
+            ));
+        }
+        let id = crate::routes::shifts::create_historical_shift(
+            &mut *tx,
+            ctx.org_id,
+            store_id,
+            ctx.user_id,
+            sale_date,
+            seller_id,
+        )
+        .await?;
+        return Ok(Some(id));
+    }
+
+    Err(AppError::BadRequest(
+        "Сегодня смена не открыта. Откройте смену, чтобы оформить продажу.".into(),
+    ))
+}
+
 pub async fn create(State(s): State<AppState>, ctx: AuthContext, Json(dto): Json<CreateSaleDto>) -> AppResult<Json<SaleView>> {
     ctx.require("sale.new")?;
     if dto.items.is_empty() {
@@ -410,23 +540,7 @@ pub async fn create(State(s): State<AppState>, ctx: AuthContext, Json(dto): Json
         return Err(AppError::Forbidden);
     }
     let shift_id = if ctx.module_enabled(atlas_domain::modules::Module::Shifts) {
-        let id: Uuid = sqlx::query_scalar(
-            "SELECT sh.id FROM shifts sh JOIN stores st ON st.id=sh.store_id \
-             WHERE sh.organization_id=$1 AND sh.store_id=$2 \
-               AND (sh.opened_at AT TIME ZONE st.timezone)::date=($3::timestamptz AT TIME ZONE st.timezone)::date \
-               AND (CASE WHEN $4::uuid IS NULL THEN sh.closed_at IS NULL AND \
-                           (st.external_id IS NULL OR ($3::timestamptz AT TIME ZONE st.timezone)::date=(now() AT TIME ZONE st.timezone)::date) \
-                         ELSE sh.id=$4 AND sh.closed_at IS NOT NULL \
-                           AND EXISTS (SELECT 1 FROM shift_staff ss WHERE ss.shift_id=sh.id AND ss.user_id=$5) END) \
-             FOR UPDATE OF sh",
-        ).bind(ctx.org_id).bind(dto.store_id).bind(sale_date).bind(dto.shift_id).bind(seller_id)
-            .fetch_optional(&mut *tx).await?
-            .ok_or_else(|| AppError::BadRequest(if dto.shift_id.is_some() {
-                "Выберите сотрудника этой закрытой смены и укажите дату смены".into()
-            } else {
-                "Для продажи сначала откройте смену этого филиала на дату продажи".into()
-            }))?;
-        Some(id)
+        resolve_shift_for_sale(&mut tx, &ctx, dto.store_id, sale_date, dto.shift_id, seller_id).await?
     } else {
         None
     };
@@ -592,7 +706,7 @@ pub async fn create(State(s): State<AppState>, ctx: AuthContext, Json(dto): Json
             .await?;
     }
     settle_sale(&mut tx, ctx.org_id, ctx.user_id, sale_id, dto.store_id, 1.0, "sale").await?;
-    if let Some(id) = dto.shift_id {
+    if let Some(id) = shift_id {
         crate::routes::shifts::refresh_closed_shift(&mut tx, ctx.org_id, id).await?;
     }
     tx.commit().await?;
@@ -810,15 +924,15 @@ async fn settle_sale(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, org: Uuid, 
 pub async fn remove(State(s): State<AppState>, ctx: AuthContext, Path(id): Path<Uuid>) -> AppResult<Json<Value>> {
     ctx.require("sale.delete")?;
     let mut tx = s.pool.begin().await?;
-    let sale: Option<(Uuid, Option<Uuid>, f64, f64, i32)> = sqlx::query_as(
-        "SELECT store_id, client_id, bonus_reduction::float8, bonus_accumulation::float8, punch_delta FROM sales \
+    let sale: Option<(Uuid, Option<Uuid>, f64, f64, i32, Option<Uuid>)> = sqlx::query_as(
+        "SELECT store_id, client_id, bonus_reduction::float8, bonus_accumulation::float8, punch_delta, shift_id FROM sales \
          WHERE id=$1 AND organization_id=$2 AND deleted_at IS NULL FOR UPDATE",
     )
     .bind(id)
     .bind(ctx.org_id)
     .fetch_optional(&mut *tx)
     .await?;
-    let (store_id, client_id, reduction, accumulation, punch_delta) =
+    let (store_id, client_id, reduction, accumulation, punch_delta, shift_id) =
         sale.ok_or_else(|| AppError::NotFound("Продажа не найдена".into()))?;
 
     // сторно: обратное движение на чистый эффект продажи и возвратов
@@ -848,6 +962,9 @@ pub async fn remove(State(s): State<AppState>, ctx: AuthContext, Path(id): Path<
     sqlx::query("UPDATE sales SET deleted_at=now() WHERE id=$1").bind(id).execute(&mut *tx).await?;
     crate::routes::finance::reverse_tx(&mut tx, id, "sale", ctx.user_id).await?;
     crate::routes::finance::reverse_tx(&mut tx, id, "sale_return", ctx.user_id).await?;
+    if let Some(shift) = shift_id {
+        crate::routes::shifts::refresh_closed_shift(&mut tx, ctx.org_id, shift).await?;
+    }
     tx.commit().await?;
     crate::events::log(&s.pool, ctx.org_id, Some(store_id), ctx.user_id, "sale_deleted", &format!("Удалена продажа {}", &id.simple().to_string()[..8])).await;
     Ok(Json(json!({ "success": true })))
