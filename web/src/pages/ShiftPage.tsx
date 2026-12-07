@@ -119,7 +119,7 @@ export default function ShiftPage() {
             })()}
             <div className="grow">
               <div className="title">{fmtDateTime(x.openedAt)} — {fmtDateTime(x.closedAt as string)} · {x.openedByName}</div>
-              <div className="sub">{x.diff === null ? 'Без сверки кассы' : `Расхождение кассы ${x.diff > 0 ? '+' : ''}${rub(x.diff)}`}{x.historical ? ' · историческая смена' : x.autoClosed ? ' · автозакрытие' : ''}</div>
+              <div className="sub">{x.historical ? 'Историческая смена · продажи без кассы' : `${x.diff === null ? 'Без сверки кассы' : `Расхождение кассы ${x.diff > 0 ? '+' : ''}${rub(x.diff)}`}${x.autoClosed ? ' · автозакрытие' : ''}`}</div>
             </div>
             <span className="price">{rub(x.totals.sales)}</span>
             <button type="button" className="btn light inline" onClick={(event) => { event.stopPropagation(); setViewing(x); }}>Отчёт</button>
