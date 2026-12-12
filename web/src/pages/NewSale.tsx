@@ -220,8 +220,9 @@ export default function NewSale() {
       // Бэкенд historical-shifts отвечает «Сегодня смена не открыта…»,
       // старые сборки — «Для продажи сначала откройте смену…». Ловим оба варианта,
       // чтобы вместо тупика сразу открыть окно внесения наличных и открыть смену.
-      const needsShift = message.toLowerCase().includes('сначала откройте смену')
-        || /смен[аы].*не открыта/i.test(message);
+      const lower = message.toLowerCase();
+      const needsShift = lower.includes('сначала откройте смену')
+        || lower.includes('сегодня смена не открыта');
       if (needsShift) {
         pendingCheckout.current = confirmed;
         setOpeningError('');
